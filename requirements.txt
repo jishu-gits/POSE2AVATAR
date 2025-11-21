@@ -1,0 +1,44 @@
+# Core numerical + scientific stack
+numpy
+scipy
+pandas
+
+# Deep learning (choose one)
+torch
+torchvision
+
+# Pose estimation frameworks (choose based on your implementation)
+# If using MMPose:
+mmpose
+mmengine
+mmcv-lite
+
+# If using Mediapipe (simple option)
+mediapipe
+
+# If using OpenPose Python API (rare, only if you compiled it):
+# openpose-python
+
+# Video / image processing
+opencv-python
+Pillow
+
+# Visualization
+matplotlib
+seaborn
+tqdm
+
+# 3D visualization / retargeting (optional but common)
+open3d
+pyquaternion
+
+# Utility libs
+pyyaml
+joblib
+
+# Optional: if exporting to Blender / FBX / GLB
+# bpy
+# pyfbx
+
+# Optional: notebook experimentation
+jupyter
