@@ -7,11 +7,6 @@ pandas
 torch
 torchvision
 
-# Pose estimation frameworks (choose based on your implementation)
-# If using MMPose:
-mmpose
-mmengine
-mmcv-lite
 
 # If using Mediapipe (simple option)
 mediapipe
