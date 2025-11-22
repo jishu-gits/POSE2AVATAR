@@ -2,197 +2,209 @@ import numpy as np
 import os
 from scipy.spatial.transform import Rotation as R
 
-# -------- BVH Skeleton Hierarchy Definition -------
-# Joint name: (parent, mediapipe index, [child])
-BVH_JOINTS = [
-    # Name           Parent         MP idx           Children
-    ('Hips',         None,          0,               ['LeftHip','RightHip','Spine']),
-    ('LeftHip',      'Hips',        23,              ['LeftKnee']),
-    ('LeftKnee',     'LeftHip',     25,              ['LeftAnkle']),
-    ('LeftAnkle',    'LeftKnee',    27,              []),
-    ('RightHip',     'Hips',        24,              ['RightKnee']),
-    ('RightKnee',    'RightHip',    26,              ['RightAnkle']),
-    ('RightAnkle',   'RightKnee',   28,              []),
-    ('Spine',        'Hips',        0,               ['Chest']),           # Approximated at Pelvis center, then Chest
-    ('Chest',        'Spine',       32,              ['Neck']),
-    ('Neck',         'Chest',       0,               ['Head']),
-    ('Head',         'Neck',        0,               []),
-    ('LeftShoulder', 'Chest',       11,              ['LeftElbow']),
-    ('LeftElbow',    'LeftShoulder',13,              ['LeftWrist']),
-    ('LeftWrist',    'LeftElbow',   15,              []),
-    ('RightShoulder','Chest',       12,              ['RightElbow']),
-    ('RightElbow',   'RightShoulder',14,             ['RightWrist']),
-    ('RightWrist',   'RightElbow',  16,              []),
-]
-
-# Map joint names for lookup
-JOINT_IDX = {joint: i for i,(joint,_,_,_) in enumerate(BVH_JOINTS)}
-MP_IDX = {joint: mp_idx for joint, _, mp_idx, _ in BVH_JOINTS}
-
-# For Spine, Neck, Head joints, we'll estimate positions by averaging mediapipe joints as there are no direct equivalents.
-def compute_virtual_joints(frame):
-    # Uses mediapipe indices:
-    LEFT_HIP, RIGHT_HIP = 23, 24
-    MID_HIPS = (frame[LEFT_HIP] + frame[RIGHT_HIP]) / 2
-    CHEST = frame[32]                     # CHEST in MediaPipe GHUM
-    LEFT_SHOULDER, RIGHT_SHOULDER = 11,12
-    MID_SHOULDERS = (frame[LEFT_SHOULDER] + frame[RIGHT_SHOULDER]) / 2
-    NOSE = 0
-    HEAD = MID_SHOULDERS + (frame[NOSE] - MID_SHOULDERS) * 1.8  # approximate head top above neck
-    
-    # Hierarchical positions per frame
-    joints = {}
-    joints['Hips']   = MID_HIPS
-    joints['Spine']  = MID_HIPS + 0.4*(CHEST - MID_HIPS)
-    joints['Chest']  = CHEST
-    joints['Neck']   = MID_SHOULDERS
-    joints['Head']   = HEAD
-    # Shoulders, elbows, wrists, hips, knees, ankles direct from MP index
-    for name, parent, mp_idx, _ in BVH_JOINTS:
-        if name not in joints and mp_idx >= 0:
-            joints[name] = frame[mp_idx]
-    return joints
-
-# -------- BVH Writing Utility ----------
-
-def bvh_write_header(f):
-    f.write("HIERARCHY\n")
-    # Skeleton layout, indentation for hierarchy
-    def joint_str(joint, joints, indent=0):
-        name, parent, mp_idx, children = [j for j in joints if j[0]==joint][0]
-        s = "  "*indent
-        if parent is None:
-            s += f"ROOT {joint}\n"
-            s += "  "*indent + "{\n"
-            s += "  "*(indent+1) + "OFFSET 0 0 0\n"
-            s += "  "*(indent+1) + "CHANNELS 6 Xposition Yposition Zposition Xrotation Yrotation Zrotation\n"
-        else:
-            s += f"JOINT {joint}\n"
-            s += "  "*indent + "{\n"
-            s += "  "*(indent+1) + "OFFSET 0 0 0\n"
-            s += "  "*(indent+1) + "CHANNELS 3 Xrotation Yrotation Zrotation\n"
-        for child in children:
-            s += joint_str(child, joints, indent+1)
-        if len(children) == 0:
-            s += "  "*(indent+1) + "End Site\n"
-            s += "  "*(indent+1) + "{\n"
-            s += "  "*(indent+2) + "OFFSET 0 0 0\n"
-            s += "  "*(indent+1) + "}\n"
-        s += "  "*indent + "}\n"
-        return s
-    f.write(joint_str('Hips', BVH_JOINTS))
-
-def bvh_write_motion(f, rotations, root_trans, nframes, fps):
-    f.write("MOTION\n")
-    f.write(f"Frames: {nframes}\n")
-    f.write(f"Frame Time: {1.0/fps:.6f}\n")
-    # Each frame: root (6) + all children (3 each, consistent order)
-    for i in range(nframes):
-        line_data = []
-        # Root translation (Blender world: assume XYZ meters)
-        line_data.extend(root_trans[i].tolist())
-        # Root rotation
-        line_data.extend(rotations[i][0].tolist())
-        # Rest joint rotations (by BVH hierarchy order, omit root)
-        for j in range(1, len(BVH_JOINTS)):
-            line_data.extend(rotations[i][j].tolist())
-        line = " ".join(f"{v:.6f}" for v in line_data)
-        f.write(line + "\n")
-
-# -------- Quaternion-to-Euler XYZ function --------
-def vec_to_quat(parent_dir, child_dir):
-    # Returns quaternion rotation from parent_dir (default = [0,1,0]) to child_dir
-    # Both should be normalized
-    ref = np.array([0,1,0])
-    if np.linalg.norm(parent_dir) > 1e-6:
-        ref = parent_dir / np.linalg.norm(parent_dir)
-    child = child_dir / np.linalg.norm(child_dir)
-    # Compute axis/angle
-    v = np.cross(ref, child)
-    s = np.linalg.norm(v)
-    c = np.dot(ref, child)
-    if s < 1e-6:
-        if c > 0:
-            return R.from_quat([0,0,0,1])
-        else:
-            # Opposite vectors
-            orth = np.array([1,0,0]) if abs(ref[0]) < 0.99 else np.array([0,1,0])
-            axis = np.cross(ref, orth)
-            axis = axis / np.linalg.norm(axis)
-            return R.from_rotvec(axis * np.pi)
-    axis = v / (s+1e-8)
-    angle = np.arctan2(s, c)
-    return R.from_rotvec(axis * angle)
-
-def bone_euler(parent_p, this_p, child_p):
-    # Given this joint, parent, child positions, get (X,Y,Z) Euler for BVH
-    # Default rest bone: along positive Y (BVH), so get rot from +Y to bone dir
-    vec = child_p - this_p
-    if np.linalg.norm(vec) < 1e-6:
-        return [0.0, 0.0, 0.0]
-    q = vec_to_quat(np.array([0,1,0]), vec)
-    euler = q.as_euler('XYZ', degrees=True)
-    return euler.tolist()
-
-def safe(arr): return np.nan_to_num(arr, nan=0.0)
-
-# ----- Main Processing -----
-INPUT = "data/keypoints_json/poses_normalized.npy"
-OUTPUT = "data/animations/output_motion.bvh"
+INPUT_NPY = "data/keypoints_json/poses_normalized.npy"
+OUTPUT_BVH = "data/animations/output_motion.bvh"
 FPS = 30
 
-if not os.path.exists(INPUT):
-    raise FileNotFoundError(f"Input file '{INPUT}' not found.")
-poses = np.load(INPUT) # (frames, 33, 3), Blender axes, unitless, root at 0
+# ============================================================
+# BVH SKELETON (15 JOINTS)
+# ============================================================
+BVH_JOINTS = [
+    ("Hips",        None,           []),
+    ("Spine",       "Hips",         []),
+    ("Chest",       "Spine",        []),
+    ("Neck",        "Chest",        []),
+    ("Head",        "Neck",         []),
 
-nframes = poses.shape[0]
+    ("LeftShoulder","Chest",        []),
+    ("LeftElbow",   "LeftShoulder", []),
+    ("LeftWrist",   "LeftElbow",    []),
 
-rotations = []   # shape (nframes, n_joints, 3)
-root_trans = []  # shape (nframes, 3)
+    ("RightShoulder","Chest",       []),
+    ("RightElbow",   "RightShoulder", []),
+    ("RightWrist",   "RightElbow",    []),
 
-for i in range(nframes):
-    frame = safe(poses[i])
-    joints = compute_virtual_joints(frame)
-    # Compute per joint rotation:
-    frame_rot = []
-    # Hips: ROOT, need translation and rotation from rest pose (global), by default identity
-    root_pos = joints['Hips']
-    root_trans.append(root_pos)  # Typically already origin by preprocessing
-    # Hips orientation: compute from vector to Chest
-    hips_dir = joints['Chest'] - joints['Hips']
-    if np.linalg.norm(hips_dir) < 1e-6:     # fallback
-        hips_dir = np.array([0,1,0])
-    q_root = vec_to_quat(np.array([0,1,0]), hips_dir)
-    root_euler = q_root.as_euler('XYZ', degrees=True)
-    frame_rot.append(root_euler)
-    # Rest of joints
-    for joint_i in range(1, len(BVH_JOINTS)):
-        name, parent, mp_idx, children = BVH_JOINTS[joint_i]
-        this_p = joints[name]
-        parent_p = joints[parent] if parent else np.zeros(3)
-        # If this joint has a child, average direction (for spine, etc)
-        if children:
-            child_p = np.mean([joints[child] for child in children], axis=0)
+    ("LeftHip",     "Hips",         []),
+    ("LeftKnee",    "LeftHip",      []),
+    ("LeftAnkle",   "LeftKnee",     []),
+
+    ("RightHip",    "Hips",         []),
+    ("RightKnee",   "RightHip",     []),
+    ("RightAnkle",  "RightKnee",    []),
+]
+
+# MediaPipe indices
+MP = {
+    "NOSE":0,
+    "LEFT_SHOULDER":11, "RIGHT_SHOULDER":12,
+    "LEFT_ELBOW":13, "RIGHT_ELBOW":14,
+    "LEFT_WRIST":15, "RIGHT_WRIST":16,
+    "LEFT_HIP":23, "RIGHT_HIP":24,
+    "LEFT_KNEE":25, "RIGHT_KNEE":26,
+    "LEFT_ANKLE":27, "RIGHT_ANKLE":28
+}
+
+# ============================================================
+# CREATE VIRTUAL JOINTS PER FRAME
+# ============================================================
+def compute_skeleton(frame):
+    f = frame
+
+    joints = {}
+
+    # ROOT
+    left_hip = f[MP["LEFT_HIP"]]
+    right_hip = f[MP["RIGHT_HIP"]]
+    hips = (left_hip + right_hip) * 0.5
+    joints["Hips"] = hips
+
+    # SPINE = halfway from hips to shoulders
+    left_sh = f[MP["LEFT_SHOULDER"]]
+    right_sh = f[MP["RIGHT_SHOULDER"]]
+    chest = (left_sh + right_sh) * 0.5
+    spine = hips + 0.4 * (chest - hips)
+
+    joints["Spine"] = spine
+    joints["Chest"] = chest
+
+    # NECK = closer to shoulders
+    neck = chest + 0.15 * (chest - spine)
+    joints["Neck"] = neck
+
+    # HEAD = extrapolate nose upward
+    nose = f[MP["NOSE"]]
+    head = neck + 0.5 * (nose - neck)
+    joints["Head"] = head
+
+    # LIMBS
+    joints["LeftShoulder"] = left_sh
+    joints["LeftElbow"] = f[MP["LEFT_ELBOW"]]
+    joints["LeftWrist"] = f[MP["LEFT_WRIST"]]
+
+    joints["RightShoulder"] = right_sh
+    joints["RightElbow"] = f[MP["RIGHT_ELBOW"]]
+    joints["RightWrist"] = f[MP["RIGHT_WRIST"]]
+
+    joints["LeftHip"] = left_hip
+    joints["LeftKnee"] = f[MP["LEFT_KNEE"]]
+    joints["LeftAnkle"] = f[MP["LEFT_ANKLE"]]
+
+    joints["RightHip"] = right_hip
+    joints["RightKnee"] = f[MP["RIGHT_KNEE"]]
+    joints["RightAnkle"] = f[MP["RIGHT_ANKLE"]]
+
+    return joints
+
+# ============================================================
+# ROTATION UTILITIES
+# ============================================================
+def bone_direction(a, b):
+    v = b - a
+    n = np.linalg.norm(v)
+    if n < 1e-6:
+        return np.array([0,1,0])
+    return v / n
+
+def dir_to_euler(dir_vec):
+    q = R.align_vectors([dir_vec], [[0,1,0]])[0]
+    return q.as_euler("XYZ", degrees=True)
+
+# ============================================================
+# BVH EXPORT HELPERS
+# ============================================================
+def write_bvh_header(f):
+    f.write("HIERARCHY\n")
+
+    def write_joint(name, parent, indent=0):
+        sp = "  " * indent
+        if parent is None:
+            f.write(f"{sp}ROOT {name}\n")
+            f.write(f"{sp}{{\n")
+            f.write(f"{sp}  OFFSET 0 0 0\n")
+            f.write(f"{sp}  CHANNELS 6 Xposition Yposition Zposition Xrotation Yrotation Zrotation\n")
         else:
-            child_p = this_p + (this_p - parent_p)  # extrapolate
-        euler = bone_euler(parent_p, this_p, child_p)
-        frame_rot.append(euler)
-rotations.append(frame_rot)
+            f.write(f"{sp}JOINT {name}\n")
+            f.write(f"{sp}{{\n")
+            f.write(f"{sp}  OFFSET 0 0 0\n")
+            f.write(f"{sp}  CHANNELS 3 Xrotation Yrotation Zrotation\n")
 
-root_trans = np.array(root_trans)
-# Stabilize root translation to 0 mean (centered on first frame)
-root_trans -= root_trans[0]
+        # recurse
+        children = [j for j in BVH_JOINTS if j[1] == name]
+        for cname, _, _ in children:
+            write_joint(cname, name, indent+1)
 
-rotations = np.array(rotations)    # shape (nframes, n_joints, 3)
+        if len(children) == 0:
+            f.write(f"{sp}  End Site\n")
+            f.write(f"{sp}  {{\n")
+            f.write(f"{sp}    OFFSET 0 0 0\n")
+            f.write(f"{sp}  }}\n")
 
-# Replace ALL NaNs with 0 (stuency)
-rotations = np.nan_to_num(rotations, nan=0.0)
-root_trans = np.nan_to_num(root_trans, nan=0.0)
+        f.write(f"{sp}}}\n")
 
-# ---- Write BVH ----
-os.makedirs(os.path.dirname(OUTPUT), exist_ok=True)
-with open(OUTPUT, 'w') as f:
-    bvh_write_header(f)
-    bvh_write_motion(f, rotations, root_trans, nframes, FPS)
+    write_joint("Hips", None)
 
-print(f"BVH exported: {OUTPUT}\nFrames: {nframes}, FPS: {FPS}, Joints: {len(BVH_JOINTS)}")
+def write_bvh_motion(f, rotations, translations, fps):
+    nframes = len(rotations)
+    f.write("MOTION\n")
+    f.write(f"Frames: {nframes}\n")
+    f.write(f"Frame Time: {1/fps:.6f}\n")
+
+    for i in range(nframes):
+        row = []
+        # ROOT
+        row.extend(translations[i])
+        row.extend(rotations[i][0])
+
+        # OTHER JOINTS
+        for j in range(1, len(BVH_JOINTS)):
+            row.extend(rotations[i][j])
+
+        f.write(" ".join(f"{x:.6f}" for x in row) + "\n")
+
+# ============================================================
+# MAIN EXPORT PIPELINE
+# ============================================================
+if __name__ == "__main__":
+    if not os.path.exists(INPUT_NPY):
+        raise FileNotFoundError(INPUT_NPY)
+
+    poses = np.load(INPUT_NPY)
+    nframes = poses.shape[0]
+
+    rot_all = np.zeros((nframes, len(BVH_JOINTS), 3))
+    trans_all = np.zeros((nframes, 3))
+
+    for i in range(nframes):
+        joints = compute_skeleton(poses[i])
+
+        # root translation
+        trans_all[i] = joints["Hips"]
+
+        # compute all rotations
+        for j, (name, parent, _) in enumerate(BVH_JOINTS):
+            if parent is None:
+                # root orientation → direction to chest
+                child = joints["Chest"]
+                root_dir = bone_direction(joints["Hips"], child)
+                rot_all[i, j] = dir_to_euler(root_dir)
+            else:
+                parent_pos = joints[parent]
+                this_pos = joints[name]
+                child_candidates = [joints[c] for c in [cj for cj,p in [(cj,p) for cj,p,_ in BVH_JOINTS] if p == name]]
+                child = child_candidates[0] if child_candidates else this_pos + (this_pos - parent_pos)
+
+                vec = bone_direction(this_pos, child)
+                rot_all[i, j] = dir_to_euler(vec)
+
+    # Remove root drift
+    trans_all -= trans_all[0]
+
+    # Write BVH
+    os.makedirs(os.path.dirname(OUTPUT_BVH), exist_ok=True)
+    with open(OUTPUT_BVH, "w") as f:
+        write_bvh_header(f)
+        write_bvh_motion(f, rot_all, trans_all, FPS)
+
+    print("BVH exported:", OUTPUT_BVH)
+    print("Frames:", nframes)
+    print("Joints:", len(BVH_JOINTS))
